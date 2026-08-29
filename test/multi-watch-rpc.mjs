@@ -117,7 +117,12 @@ const bootstrap = async (url) => {
 	assert.equal(response.status, 200);
 	const cookie = (response.headers.get("set-cookie") ?? "").split(";", 1)[0];
 	assert.ok(cookie);
-	return { origin: new URL(url).origin, cookie, html: await response.text() };
+	return {
+		origin: new URL(url).origin,
+		cookie,
+		html: await response.text(),
+		contentSecurityPolicy: response.headers.get("content-security-policy") ?? "",
+	};
 };
 const getPage = async (session) => {
 	const response = await fetch(session.origin, { headers: { cookie: session.cookie } });
@@ -140,6 +145,9 @@ try {
 	const oneSession = await bootstrap(urls[0]);
 	assert.match(oneSession.html, /<title>one\.md — Markdown Preview<\/title>/);
 	assert.match(oneSession.html, /data-watch-control="source"[^>]*>one\.md<\/span>/);
+	assert.doesNotMatch(oneSession.html, /id="pi-markdown-preview-csp"/, "Watch responses should rely on the HTTP CSP rather than retaining the one-shot CSP meta tag.");
+	assert.match(oneSession.contentSecurityPolicy, /form-action 'none'/);
+	assert.match(oneSession.contentSecurityPolicy, /script-src-attr 'none'/);
 
 	await command(`/preview-browser -w --file ${JSON.stringify(two)}`);
 	urls = await waitOpenCount(2);

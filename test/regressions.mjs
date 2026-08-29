@@ -74,8 +74,8 @@ assert.match(
 );
 assert.match(
 	src,
-	/const cacheKey = buildRenderCacheKey\(`\$\{style\.cacheKey\}\|fontSize=\$\{previewFontSizePx\}\|scale=\$\{deviceScaleFactor\}`,[\s\S]*?resourcePath,[\s\S]*?isLatex\)/,
-	"renderPreview should scope cache by style/resourcePath/isLatex/fontSize/deviceScaleFactor.",
+	/const cacheKey = buildRenderCacheKey\(`\$\{style\.cacheKey\}\|fontSize=\$\{previewFontSizePx\}\|scale=\$\{deviceScaleFactor\}`,[\s\S]*?resourcePath\)/,
+	"renderPreview should scope cache by style/resourcePath/fontSize/deviceScaleFactor.",
 );
 assert.ok(
 	src.includes("truncatedPages: cached.truncatedPages === true")
@@ -85,21 +85,24 @@ assert.ok(
 
 assert.match(
 	src,
-	/markdown\+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header\+tex_math_dollars\+autolink_bare_uris-raw_html-raw_attribute/,
-	"HTML preview input format should allow lists, blockquotes, and headings without a preceding blank line and disable raw HTML, including raw attributed blocks.",
+	/markdown\+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header\+tex_math_dollars\+autolink_bare_uris-raw_html-raw_attribute-raw_tex/,
+	"HTML preview input format should allow lists, blockquotes, and headings without a preceding blank line and disable raw HTML, raw attributes, and raw TeX.",
 );
 assert.match(
 	src,
-	/\["-f", inputFormat, "-t", "html5", "--mathml", "--wrap=none"\]/,
-	"HTML preview should pass --wrap=none so long annotation markers survive pandoc wrapping.",
+	/\["-f", markdownPandocFormat, "-t", "html5", "--mathml", "--wrap=none", "--sandbox"\]/,
+	"HTML preview should pass --wrap=none and --sandbox so long annotation markers survive pandoc wrapping without unrestricted reader/writer IO.",
 );
 assert.match(src, /const PANDOC_FIGURE_CROSSREF_FILTER_PATH = fileURLToPath\(new URL\("\.\/shared\/pandoc-figure-crossrefs\.lua", import\.meta\.url\)\);/);
+assert.match(src, /const PANDOC_SECURITY_FILTER_PATH = fileURLToPath\(new URL\("\.\/shared\/pandoc-security\.lua", import\.meta\.url\)\);/);
 assert.equal((src.match(/--lua-filter=\$\{PANDOC_FIGURE_CROSSREF_FILTER_PATH\}/g) ?? []).length, 3, "HTML and both Markdown-to-PDF paths should use the trusted lightweight figure-reference filter.");
-assert.match(src, /if \(!isLatex\) args\.push\(`--lua-filter=\$\{PANDOC_FIGURE_CROSSREF_FILTER_PATH\}`\);/, "Direct LaTeX input must not pass through the Markdown figure-reference filter.");
+assert.equal((src.match(/--lua-filter=\$\{PANDOC_SECURITY_FILTER_PATH\}/g) ?? []).length, 3, "All Pandoc paths should use the trusted document-security filter.");
+assert.equal((src.match(/raw_html-raw_attribute-raw_tex/g) ?? []).length, 3, "All Markdown Pandoc paths should disable raw TeX input.");
+assert.doesNotMatch(src, /isLatex|PreviewInputFormat|PREVIEW_INPUT_FORMATS|inputFormat:/, "Direct LaTeX input and its format selector should not remain in the extension.");
 assert.match(
 	src,
-	/markdown\+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header\+tex_math_dollars\+autolink_bare_uris\+superscript\+subscript-raw_html-raw_attribute/,
-	"PDF input format should allow lists, blockquotes, and headings without a preceding blank line and disable raw HTML/raw attributed blocks.",
+	/markdown\+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header\+tex_math_dollars\+autolink_bare_uris\+superscript\+subscript-raw_html-raw_attribute-raw_tex/,
+	"PDF input format should allow lists, blockquotes, and headings without a preceding blank line and disable raw HTML, raw attributes, and raw TeX.",
 );
 assert.ok(
 	src.includes(String.raw`\\IfFileExists{titlesec.sty}`) && src.includes(String.raw`\\IfFileExists{enumitem.sty}`),
@@ -128,9 +131,14 @@ assert.ok(
 	"PDF preamble should enable wrap-friendly highlighted verbatim blocks when fvextra is available.",
 );
 assert.ok(
-	src.includes("--pdf-engine-opt=-interaction=nonstopmode") && src.includes("--pdf-engine-opt=-halt-on-error"),
-	"PDF export should pass non-interactive LaTeX engine options when using LaTeX engines.",
+	src.includes("--pdf-engine-opt=-interaction=nonstopmode")
+		&& src.includes("--pdf-engine-opt=-halt-on-error")
+		&& src.includes("--pdf-engine-opt=-no-shell-escape")
+		&& src.includes('"-no-shell-escape"'),
+	"PDF export should pass non-interactive and shell-disabled LaTeX engine options.",
 );
+assert.match(src, /const PREVIEW_CSP_META_ID = "pi-markdown-preview-csp";/, "Browser previews should carry a marked CSP meta tag.");
+assert.match(src, /script-src-attr 'none'/, "Browser previews should block assistant-authored inline event handlers.");
 assert.match(
 	src,
 	/child\.stdout\.on\("data", \(chunk: Buffer \| string\) => \{\s*stdoutChunks\.push/s,
@@ -499,10 +507,18 @@ assert.match(parsePreviewArgs("-b --responses").error ?? "", /only valid with --
 assert.match(parsePreviewArgs("-b -w --stop").error ?? "", /Cannot use --watch and --stop together/, "Short watch and stop operations should be mutually exclusive.");
 assert.equal(getBrowserFileWatchId("C:\\Users\\Oliver\\Report.md", "win32"), "file:c:\\Users\\Oliver\\Report.md", "Windows watcher IDs should normalize only drive-letter case.");
 assert.notEqual(getBrowserFileWatchId("C:\\Work\\Report.md", "win32"), getBrowserFileWatchId("C:\\Work\\report.md", "win32"), "Path identity should not conflate differently cased aliases on case-sensitive Windows directories.");
-assert.deepEqual(prepareFilePreview("report.md", "# Report"), { markdown: "# Report", isLatex: false });
-assert.deepEqual(prepareFilePreview("report.tex", "\\section{Report}"), { markdown: "\\section{Report}", isLatex: true });
+assert.deepEqual(prepareFilePreview("report.md", "# Report"), { markdown: "# Report" });
+assert.throws(
+	() => prepareFilePreview("report.tex", "\\section{Report}"),
+	/LaTeX source files .* are not supported/,
+	".tex files must not enter a preview or export path.",
+);
+assert.throws(
+	() => prepareFilePreview("report.latex", "\\section{Report}"),
+	/LaTeX source files .* are not supported/,
+	".latex files must not enter a preview or export path.",
+);
 const preparedCodeFile = prepareFilePreview("example.ts", "const answer = 42;");
-assert.equal(preparedCodeFile.isLatex, false);
 assert.match(preparedCodeFile.markdown, /```typescript/);
 assert.match(preparedCodeFile.markdown, /const answer = 42;/);
 assert.equal(
@@ -785,6 +801,7 @@ assert.doesNotMatch(strippedDottedYaml, /remove body comment/);
 assert.match(strippedDottedYaml, /\nBody$/);
 
 const figureCrossrefFilterPath = resolve(process.cwd(), "shared", "pandoc-figure-crossrefs.lua");
+const securityFilterPath = resolve(process.cwd(), "shared", "pandoc-security.lua");
 const figureCrossrefPandocCommand = process.env.PANDOC_PATH?.trim() || "pandoc";
 const figureCrossrefPandocVersion = spawnSync(figureCrossrefPandocCommand, ["--version"], { encoding: "utf8" });
 assert.equal(figureCrossrefPandocVersion.status, 0, figureCrossrefPandocVersion.stderr || figureCrossrefPandocVersion.error?.message);
@@ -797,6 +814,47 @@ const rawAttributedHtmlResult = spawnSync(
 assert.equal(rawAttributedHtmlResult.status, 0, rawAttributedHtmlResult.stderr || rawAttributedHtmlResult.error?.message);
 assert.doesNotMatch(rawAttributedHtmlResult.stdout, /<script>/i, "Raw attributed HTML blocks must not bypass the disabled raw-HTML boundary.");
 assert.match(rawAttributedHtmlResult.stdout, /&lt;script&gt;/, "Disabled raw attributed HTML should remain visible inert code.");
+const securityFilterResult = spawnSync(
+	figureCrossrefPandocCommand,
+	["-f", "markdown-raw_html-raw_attribute", "-t", "html5", "--sandbox", "--wrap=none", `--lua-filter=${securityFilterPath}`],
+	{
+		input: [
+			'![Safe](https://example.com/safe.png){#safe-id title="safe"}',
+			'![Bad](missing.png){onerror="alert(1)"}',
+			'[Bad](javascript:alert(2)){onclick="alert(3)"}',
+			'<span onmouseover="alert(4)">Bad</span>',
+			'<script>alert(5)</script>',
+		].join("\n\n"),
+		encoding: "utf8",
+	},
+);
+assert.equal(securityFilterResult.status, 0, securityFilterResult.stderr || securityFilterResult.error?.message);
+assert.match(securityFilterResult.stdout, /<figure id="safe-id">/, "The document-security filter should preserve safe figure identifiers.");
+assert.doesNotMatch(securityFilterResult.stdout, /\bon(?:error|click|mouseover)\s*=/i, "The document-security filter should remove active HTML event attributes.");
+assert.doesNotMatch(securityFilterResult.stdout, /(?:href|src)="(?:javascript|data|vbscript):/i, "The document-security filter should remove unsafe link and image destinations.");
+assert.doesNotMatch(securityFilterResult.stdout, /<script\b/i, "The document-security filter should keep script markup inert.");
+const markdownPdfSecurityResult = spawnSync(
+	figureCrossrefPandocCommand,
+	[
+		"-f",
+		"markdown+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header+tex_math_dollars+autolink_bare_uris+superscript+subscript-raw_html-raw_attribute-raw_tex",
+		"-t", "latex", "--sandbox", "--wrap=none", `--lua-filter=${securityFilterPath}`,
+	],
+	{
+		input: [
+			String.raw`\input{/etc/passwd}`,
+			String.raw`\include{secret}`,
+			String.raw`\openin15=/etc/passwd`,
+			String.raw`\openout15=/tmp/poc`,
+			String.raw`\write18{touch /tmp/poc}`,
+			String.raw`Math $\input{/etc/passwd}$ and $\frac{1}{2}$`,
+		].join("\n\n"),
+		encoding: "utf8",
+	},
+);
+assert.equal(markdownPdfSecurityResult.status, 0, markdownPdfSecurityResult.stderr || markdownPdfSecurityResult.error?.message);
+assert.doesNotMatch(markdownPdfSecurityResult.stdout, /\\(?:input|include|openin|openout|write18)(?:\b|\d)/i, "Markdown PDF input must not pass active file or shell TeX commands to the LaTeX engine.");
+assert.match(markdownPdfSecurityResult.stdout, /\\textbackslash input/, "Blocked Markdown TeX commands should be emitted as escaped text.");
 const figureCrossrefFixture = `See @fig-elephant and @fig:whale. Missing @fig-missing.
 Qualified [see @fig-elephant, p. 2] remains unresolved.
 
@@ -1136,8 +1194,8 @@ async function assertBrowserWatchSymlinkResourceRoot() {
 await assertBrowserWatchServer();
 await assertBrowserWatchSymlinkResourceRoot();
 
-assert.match(src, /const RENDER_VERSION = "v28";/, "Comment, local-media, and figure-reference rendering changes should invalidate older preview caches.");
-assert.match(src, /const MERMAID_BROWSER_VERSION = "11\.16\.0";/, "Browser Mermaid version should match the CLI validator.");
+assert.match(src, /const RENDER_VERSION = "v29";/, "Security-filter and CSP rendering changes should invalidate older preview caches.");
+assert.match(src, /const MERMAID_BROWSER_VERSION = "11\.16\.1";/, "Browser Mermaid version should use the patched release.");
 assert.match(
 	src,
 	/if \(usesSupportedMermaidIconPack\(source\)\) \{\s*args\.push\("--iconPacks", \.\.\.MERMAID_CLI_ICON_PACKS\);\s*\}/,
@@ -1459,8 +1517,8 @@ async function renderMermaidBrowserFixture(theme, fixture, options = {}) {
 		await page.setRequestInterception(true);
 		page.on("request", async (request) => {
 			const url = new URL(request.url());
-			const mermaidFixture = url.hostname === "cdn.jsdelivr.net" && url.pathname.startsWith("/npm/mermaid@11.16.0/")
-				? resolve(fixtureRoot, "mermaid", url.pathname.slice("/npm/mermaid@11.16.0/".length))
+			const mermaidFixture = url.hostname === "cdn.jsdelivr.net" && url.pathname.startsWith("/npm/mermaid@11.16.1/")
+				? resolve(fixtureRoot, "mermaid", url.pathname.slice("/npm/mermaid@11.16.1/".length))
 				: undefined;
 			const iconFixture = url.hostname === "unpkg.com" ? iconFixtures.get(url.pathname) : undefined;
 			if (iconFixture && options.failIconPack === iconFixture.name) {
@@ -1690,10 +1748,11 @@ try {
 	assert.deepEqual(previewExportParameters.required, ["format"], "Only preview_export format should be required.");
 	assert.deepEqual(previewExportParameters.properties.format.enum, ["pdf", "html", "png"], "preview_export format should retain its enum values.");
 	assert.deepEqual(previewExportParameters.properties.source.enum, ["last_assistant", "file", "markdown"], "Optional preview_export source should retain its enum values.");
-	assert.deepEqual(previewExportParameters.properties.inputFormat.enum, ["markdown", "latex"], "Optional preview_export input format should retain its enum values.");
+	assert.equal(previewExportParameters.properties.inputFormat, undefined, "preview_export should not expose a direct LaTeX input format.");
 	assert.equal(previewExportParameters.properties.source.type, "string", "Optional enum properties should remain string schemas.");
 	assert.equal(Check(previewExportParameters, { format: "pdf" }), true, "preview_export should accept required parameters without optional fields.");
-	assert.equal(Check(previewExportParameters, { format: "png", source: "file", path: "report.md", inputFormat: "markdown" }), true, "preview_export should accept valid optional enum values.");
+	assert.equal(Check(previewExportParameters, { format: "png", source: "file", path: "report.md" }), true, "preview_export should accept valid Markdown file input.");
+	assert.equal(Check(previewExportParameters, { format: "pdf", markdown: "\\section{No direct LaTeX}", inputFormat: "latex" }), false, "preview_export should reject the removed direct LaTeX input selector.");
 	assert.equal(Check(previewExportParameters, { format: "docx" }), false, "preview_export should reject invalid format values.");
 	assert.equal(Check(previewExportParameters, { format: "pdf", source: "other" }), false, "preview_export should reject invalid optional enum values.");
 	assert.equal(Check(previewExportParameters, { source: "file" }), false, "preview_export should continue requiring format.");
