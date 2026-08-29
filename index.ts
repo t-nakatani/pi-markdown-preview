@@ -14,7 +14,7 @@ import {
 	type TUI,
 } from "@earendil-works/pi-tui";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, statSync, type Stats, unwatchFile, watchFile } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -78,10 +78,12 @@ function getPiManagedMermaidCliPath(
 const CACHE_DIR = getPreviewCacheDir();
 const MERMAID_PDF_CACHE_DIR = join(CACHE_DIR, "mermaid-pdf");
 const PREVIEW_ANNOTATION_PLACEHOLDER_PREFIX = "PIMDPREVIEWANNOT";
+const PREVIEW_CSP_META_ID = "pi-markdown-preview-csp";
 const ANNOTATION_HELPERS_SOURCE = readFileSync(new URL("./client/annotation-helpers.js", import.meta.url), "utf-8");
 const PANDOC_FIGURE_CROSSREF_FILTER_PATH = fileURLToPath(new URL("./shared/pandoc-figure-crossrefs.lua", import.meta.url));
-const RENDER_VERSION = "v28";
-const MERMAID_BROWSER_VERSION = "11.16.0";
+const PANDOC_SECURITY_FILTER_PATH = fileURLToPath(new URL("./shared/pandoc-security.lua", import.meta.url));
+const RENDER_VERSION = "v29";
+const MERMAID_BROWSER_VERSION = "11.16.1";
 const MERMAID_CLI_ICON_PACKS = ["@iconify-json/lucide", "@iconify-json/logos"] as const;
 const MERMAID_BROWSER_ICON_PACKS = [
 	{ name: "lucide", url: "https://unpkg.com/@iconify-json/lucide@1/icons.json" },
@@ -130,7 +132,6 @@ type ThemeMode = "dark" | "light";
 type PreviewTarget = "terminal" | "browser" | "pdf";
 type PreviewExportFormat = "pdf" | "html" | "png";
 type PreviewExportSource = "last_assistant" | "file" | "markdown";
-type PreviewInputFormat = "markdown" | "latex";
 
 interface PreviewPalette {
 	bg: string;
@@ -231,14 +232,12 @@ interface PreviewAnnotationPlaceholder {
 interface ResolvedPreviewInput {
 	markdown: string;
 	resourcePath: string | undefined;
-	isLatex: boolean;
 	source: PreviewExportSource;
 	sourceDescription: string;
 }
 
 interface PreparedFilePreview {
 	markdown: string;
-	isLatex: boolean;
 }
 
 interface PreviewExportToolDetails {
@@ -256,7 +255,6 @@ interface PreviewExportToolDetails {
 
 const PREVIEW_EXPORT_FORMATS = ["pdf", "html", "png"] as const;
 const PREVIEW_EXPORT_SOURCES = ["last_assistant", "file", "markdown"] as const;
-const PREVIEW_INPUT_FORMATS = ["markdown", "latex"] as const;
 
 const previewExportSchema = Type.Object({
 	format: stringEnum(PREVIEW_EXPORT_FORMATS, {
@@ -269,10 +267,7 @@ const previewExportSchema = Type.Object({
 		description: "Source file path when source is file. Relative paths resolve against pi's current working directory. A leading @ is ignored.",
 	})),
 	markdown: Type.Optional(Type.String({
-		description: "Markdown or LaTeX content to render when source is markdown. Prefer this for content composed in the same assistant turn.",
-	})),
-	inputFormat: Type.Optional(stringEnum(PREVIEW_INPUT_FORMATS, {
-		description: "Interpret direct markdown content as markdown or latex. File inputs auto-detect .tex.",
+		description: "Markdown content to render when source is markdown. Prefer this for content composed in the same assistant turn.",
 	})),
 	resourcePath: Type.Optional(Type.String({
 		description: "Base directory for resolving relative images/assets when source is markdown. Defaults to pi's current working directory.",
@@ -392,14 +387,18 @@ function getPdfRenderTimeoutMs(): number {
 	return DEFAULT_PDF_RENDER_TIMEOUT_MS;
 }
 
-function getLatexEngineName(engine: string): string {
+function getPdfEngineName(engine: string): string {
 	return basename(engine).toLowerCase().replace(/\.exe$/, "");
 }
 
-function getPandocLatexEngineOptions(engine: string): string[] {
-	const engineName = getLatexEngineName(engine);
+function getPandocPdfEngineOptions(engine: string): string[] {
+	const engineName = getPdfEngineName(engine);
 	if (!["pdflatex", "xelatex", "lualatex", "latexmk"].includes(engineName)) return [];
-	return ["--pdf-engine-opt=-interaction=nonstopmode", "--pdf-engine-opt=-halt-on-error"];
+	return [
+		"--pdf-engine-opt=-interaction=nonstopmode",
+		"--pdf-engine-opt=-halt-on-error",
+		"--pdf-engine-opt=-no-shell-escape",
+	];
 }
 
 function formatTimeoutMs(timeoutMs: number): string {
@@ -978,12 +977,18 @@ function getBrowserFileWatchSourceLabel(ctx: ExtensionContext, filePath: string)
 	return basename(filePath);
 }
 
+function assertSupportedFilePreviewPath(filePath: string): void {
+	const extension = extname(filePath).replace(/^\./, "").toLowerCase();
+	if (extension === "tex" || extension === "latex") {
+		throw new Error("LaTeX source files (.tex/.latex) are not supported by pi-markdown-preview.");
+	}
+}
+
 function prepareFilePreview(filePath: string, fileContent: string): PreparedFilePreview {
-	if (isLatexFile(filePath)) return { markdown: fileContent, isLatex: true };
-	if (isMarkdownFile(filePath)) return { markdown: fileContent, isLatex: false };
+	assertSupportedFilePreviewPath(filePath);
+	if (isMarkdownFile(filePath)) return { markdown: fileContent };
 	return {
 		markdown: wrapCodeAsMarkdown(fileContent, detectLanguageFromPath(filePath), filePath),
-		isLatex: false,
 	};
 }
 
@@ -993,7 +998,6 @@ async function resolvePreviewInput(
 		source?: PreviewExportSource;
 		path?: string;
 		markdown?: string;
-		inputFormat?: PreviewInputFormat;
 		resourcePath?: string;
 	},
 ): Promise<ResolvedPreviewInput> {
@@ -1004,6 +1008,7 @@ async function resolvePreviewInput(
 			throw new Error("preview_export source=file requires path.");
 		}
 		const filePath = resolveUserPath(ctx, options.path);
+		assertSupportedFilePreviewPath(filePath);
 		const fileContent = await readFile(filePath, "utf-8");
 		const prepared = prepareFilePreview(filePath, fileContent);
 		return {
@@ -1019,13 +1024,11 @@ async function resolvePreviewInput(
 			throw new Error("preview_export source=markdown requires markdown content.");
 		}
 		const resourcePath = options.resourcePath?.trim() ? resolveUserPath(ctx, options.resourcePath) : ctx.cwd;
-		const isLatex = options.inputFormat === "latex";
 		return {
 			markdown: options.markdown,
 			resourcePath,
-			isLatex,
 			source,
-			sourceDescription: isLatex ? "provided LaTeX" : "provided markdown",
+			sourceDescription: "provided markdown",
 		};
 	}
 
@@ -1036,7 +1039,6 @@ async function resolvePreviewInput(
 	return {
 		markdown,
 		resourcePath: ctx.cwd,
-		isLatex: false,
 		source,
 		sourceDescription: "latest assistant response",
 	};
@@ -1519,7 +1521,6 @@ const EXT_TO_LANG: Record<string, string> = {
 	graphql: "graphql",
 	proto: "protobuf",
 	tf: "hcl", hcl: "hcl",
-	tex: "latex", latex: "latex",
 	qmd: "markdown",
 	diff: "diff", patch: "diff",
 	f90: "fortran", f95: "fortran", f03: "fortran", f: "fortran", for: "fortran",
@@ -1539,13 +1540,6 @@ function detectLanguageFromPath(filePath: string): string | undefined {
 function isMarkdownFile(filePath: string): boolean {
 	const ext = extname(filePath).replace(/^\./, "").toLowerCase();
 	return MARKDOWN_EXTENSIONS.has(ext);
-}
-
-const LATEX_EXTENSIONS = new Set(["tex", "latex"]);
-
-function isLatexFile(filePath: string): boolean {
-	const ext = extname(filePath).replace(/^\./, "").toLowerCase();
-	return LATEX_EXTENSIONS.has(ext);
 }
 
 function normalizeFenceLanguage(language: string | undefined): string | undefined {
@@ -1838,10 +1832,9 @@ function getCachePaths(markdownPage: string, styleKey: string) {
 	};
 }
 
-function buildRenderCacheKey(styleKey: string, resourcePath?: string, isLatex?: boolean): string {
-	const format = isLatex ? "latex" : "markdown";
+function buildRenderCacheKey(styleKey: string, resourcePath?: string): string {
 	const resolvedResourcePath = resourcePath ? resolvePath(resourcePath) : "";
-	return `${styleKey}\u0000${format}\u0000${resolvedResourcePath}`;
+	return `${styleKey}\u0000markdown\u0000${resolvedResourcePath}`;
 }
 
 async function readCachedPage(markdownPage: string, styleKey: string): Promise<CachedPage | undefined> {
@@ -2002,14 +1995,14 @@ async function collectPreviewPageLayout(page: Page): Promise<PreviewPageLayout> 
 	}, PAGE_HEIGHT_PX);
 }
 
-function prepareBrowserPreviewMarkdown(markdown: string, isLatex?: boolean): {
+function prepareBrowserPreviewMarkdown(markdown: string): {
 	normalizedMarkdown: string;
 	pandocMarkdown: string;
 	annotationPlaceholders: PreviewAnnotationPlaceholder[];
 } {
-	const markdownWithoutHtmlComments = isLatex ? markdown : stripMarkdownHtmlCommentsPreservingYamlFrontMatter(markdown);
-	const normalizedMarkdown = isLatex ? markdownWithoutHtmlComments : normalizeMarkdownFencedBlocks(normalizeObsidianImages(normalizeMathDelimiters(markdownWithoutHtmlComments)));
-	if (isLatex || !hasMarkdownAnnotationMarkers(normalizedMarkdown)) {
+	const markdownWithoutHtmlComments = stripMarkdownHtmlCommentsPreservingYamlFrontMatter(markdown);
+	const normalizedMarkdown = normalizeMarkdownFencedBlocks(normalizeObsidianImages(normalizeMathDelimiters(markdownWithoutHtmlComments)));
+	if (!hasMarkdownAnnotationMarkers(normalizedMarkdown)) {
 		return { normalizedMarkdown, pandocMarkdown: normalizedMarkdown, annotationPlaceholders: [] };
 	}
 
@@ -2024,11 +2017,11 @@ function prepareBrowserPreviewMarkdown(markdown: string, isLatex?: boolean): {
 	};
 }
 
-async function renderPreview(markdown: string, style: PreviewStyle, signal?: AbortSignal, resourcePath?: string, skipCache?: boolean, isLatex?: boolean, fontSizePx?: number): Promise<RenderPreviewResult> {
-	const { normalizedMarkdown, pandocMarkdown, annotationPlaceholders } = prepareBrowserPreviewMarkdown(markdown, isLatex);
+async function renderPreview(markdown: string, style: PreviewStyle, signal?: AbortSignal, resourcePath?: string, skipCache?: boolean, fontSizePx?: number): Promise<RenderPreviewResult> {
+	const { normalizedMarkdown, pandocMarkdown, annotationPlaceholders } = prepareBrowserPreviewMarkdown(markdown);
 	const previewFontSizePx = normalizePreviewFontSizePx(fontSizePx, DEFAULT_TERMINAL_PREVIEW_FONT_SIZE_PX);
 	const deviceScaleFactor = getTerminalDeviceScaleFactor();
-	const cacheKey = buildRenderCacheKey(`${style.cacheKey}|fontSize=${previewFontSizePx}|scale=${deviceScaleFactor}`, resourcePath, isLatex);
+	const cacheKey = buildRenderCacheKey(`${style.cacheKey}|fontSize=${previewFontSizePx}|scale=${deviceScaleFactor}`, resourcePath);
 
 	// Check cache for the full render (keyed on full markdown content).
 	const cached = skipCache ? undefined : await readCachedPage(normalizedMarkdown, cacheKey);
@@ -2042,7 +2035,7 @@ async function renderPreview(markdown: string, style: PreviewStyle, signal?: Abo
 			const pageCached = i === 0 ? cached : await readCachedPage(pageKey, cacheKey);
 			if (!pageCached) {
 				// Cache is incomplete; re-render.
-				return renderPreview(markdown, style, signal, resourcePath, true, isLatex, previewFontSizePx);
+				return renderPreview(markdown, style, signal, resourcePath, true, previewFontSizePx);
 			}
 			pages.push({
 				base64Png: pageCached.buffer.toString("base64"),
@@ -2056,7 +2049,7 @@ async function renderPreview(markdown: string, style: PreviewStyle, signal?: Abo
 
 	await mkdir(CACHE_DIR, { recursive: true });
 
-	const fragmentHtml = await renderMarkdownToHtmlWithPandoc(pandocMarkdown, resourcePath, isLatex);
+	const fragmentHtml = await renderMarkdownToHtmlWithPandoc(pandocMarkdown, resourcePath);
 	const html = buildBrowserHtmlFromPandocFragment(fragmentHtml, style, resourcePath, annotationPlaceholders, previewFontSizePx);
 
 	let browserPage: Page | undefined;
@@ -2332,11 +2325,11 @@ class MarkdownPreviewOverlay {
 	}
 }
 
-async function renderWithLoader(ctx: ExtensionCommandContext, markdown: string, resourcePath?: string, isLatex?: boolean, fontSizePx?: number): Promise<RenderWithLoaderResult | null> {
+async function renderWithLoader(ctx: ExtensionCommandContext, markdown: string, resourcePath?: string, fontSizePx?: number): Promise<RenderWithLoaderResult | null> {
 	type LoaderResult = { ok: true; preview: RenderPreviewResult } | { ok: false; error: string } | { ok: false; cancelled: true };
 
 	const result = await ctx.ui.custom<LoaderResult>((tui, theme, _kb, done) => {
-		const loader = new BorderedLoader(tui, theme, "Rendering markdown + LaTeX preview...");
+		const loader = new BorderedLoader(tui, theme, "Rendering markdown preview...");
 		let settled = false;
 		const resolve = (value: LoaderResult) => {
 			if (settled) return;
@@ -2349,7 +2342,7 @@ async function renderWithLoader(ctx: ExtensionCommandContext, markdown: string, 
 		void (async () => {
 			try {
 				const style = getPreviewStyle(ctx.ui.theme);
-				const preview = await renderPreview(markdown, style, loader.signal, resourcePath, undefined, isLatex, fontSizePx);
+				const preview = await renderPreview(markdown, style, loader.signal, resourcePath, undefined, fontSizePx);
 				if (loader.signal.aborted) {
 					resolve({ ok: false, cancelled: true });
 					return;
@@ -2367,7 +2360,7 @@ async function renderWithLoader(ctx: ExtensionCommandContext, markdown: string, 
 	if (!result) {
 		try {
 			const style = getPreviewStyle(ctx.ui.theme);
-			const preview = await renderPreview(markdown, style, undefined, resourcePath, undefined, isLatex, fontSizePx);
+			const preview = await renderPreview(markdown, style, undefined, resourcePath, undefined, fontSizePx);
 			return { preview, supportsCustomUi: false };
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -2457,7 +2450,7 @@ async function pickAssistantMessage(ctx: ExtensionCommandContext): Promise<strin
 	return selected ? selected.markdown : null;
 }
 
-export async function openPreview(ctx: ExtensionCommandContext, markdownOverride?: string, resourcePath?: string, isLatex?: boolean, fontSizePx?: number): Promise<void> {
+export async function openPreview(ctx: ExtensionCommandContext, markdownOverride?: string, resourcePath?: string, fontSizePx?: number): Promise<void> {
 	const markdown = markdownOverride ?? getLastAssistantMarkdown(ctx);
 	if (!markdown) {
 		ctx.ui.notify("No assistant markdown found in the current branch.", "warning");
@@ -2465,7 +2458,7 @@ export async function openPreview(ctx: ExtensionCommandContext, markdownOverride
 	}
 
 	const previewFontSizePx = normalizePreviewFontSizePx(fontSizePx, DEFAULT_TERMINAL_PREVIEW_FONT_SIZE_PX);
-	const rendered = await renderWithLoader(ctx, markdown, resourcePath, isLatex, previewFontSizePx);
+	const rendered = await renderWithLoader(ctx, markdown, resourcePath, previewFontSizePx);
 	if (!rendered) return;
 
 	const { preview: initialPreview, supportsCustomUi } = rendered;
@@ -2490,11 +2483,11 @@ export async function openPreview(ctx: ExtensionCommandContext, markdownOverride
 			done,
 			async () => {
 				const style = getPreviewStyle(ctx.ui.theme);
-				const refreshed = await renderPreview(markdown, style, undefined, resourcePath, true, isLatex, previewFontSizePx);
+				const refreshed = await renderPreview(markdown, style, undefined, resourcePath, true, previewFontSizePx);
 				return refreshed;
 			},
 			async () => {
-				await openPreviewInBrowser(ctx, markdown, resourcePath, isLatex, previewFontSizePx);
+				await openPreviewInBrowser(ctx, markdown, resourcePath, previewFontSizePx);
 			},
 		),
 	);
@@ -2568,12 +2561,13 @@ async function openFileInDefaultBrowser(pathOrUrl: string, preferCmuxBrowser = f
 	});
 }
 
-async function renderMarkdownToHtmlWithPandoc(markdown: string, resourcePath?: string, isLatex?: boolean): Promise<string> {
+async function renderMarkdownToHtmlWithPandoc(markdown: string, resourcePath?: string): Promise<string> {
 	const pandocCommand = process.env.PANDOC_PATH?.trim() || "pandoc";
-	const pandocInput = isLatex ? markdown : normalizeMarkdownFencedBlocks(markdown);
-	const inputFormat = isLatex ? "latex" : "markdown+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header+tex_math_dollars+autolink_bare_uris-raw_html-raw_attribute";
-	const args = ["-f", inputFormat, "-t", "html5", "--mathml", "--wrap=none"];
-	if (!isLatex) args.push(`--lua-filter=${PANDOC_FIGURE_CROSSREF_FILTER_PATH}`);
+	const pandocInput = normalizeMarkdownFencedBlocks(markdown);
+	const markdownPandocFormat = "markdown+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header+tex_math_dollars+autolink_bare_uris-raw_html-raw_attribute-raw_tex";
+	const args = ["-f", markdownPandocFormat, "-t", "html5", "--mathml", "--wrap=none", "--sandbox"];
+	args.push(`--lua-filter=${PANDOC_SECURITY_FILTER_PATH}`);
+	args.push(`--lua-filter=${PANDOC_FIGURE_CROSSREF_FILTER_PATH}`);
 	if (resourcePath) args.push(`--resource-path=${resourcePath}`);
 
 	return await new Promise<string>((resolve, reject) => {
@@ -2706,109 +2700,17 @@ async function ensurePdfPreamble(): Promise<string> {
 	return PDF_PREAMBLE_PATH;
 }
 
-async function compileLatexToPdf(latexSource: string, outputPath: string, resourcePath?: string): Promise<void> {
-	const engine = process.env.PANDOC_PDF_ENGINE?.trim() || "xelatex";
-	const tmpDir = join(CACHE_DIR, `_latex_${Date.now()}`);
-	await mkdir(tmpDir, { recursive: true });
-
-	const texPath = join(tmpDir, "input.tex");
-	await writeFile(texPath, latexSource, "utf-8");
-
-	// Symlink resource directory contents so \includegraphics can find figures
-	if (resourcePath) {
-		const { readdirSync } = await import("node:fs");
-		try {
-			for (const entry of readdirSync(resourcePath)) {
-				const src = join(resourcePath, entry);
-				const dest = join(tmpDir, entry);
-				try { await import("node:fs/promises").then(fs => fs.symlink(src, dest)); } catch { /* ignore collisions */ }
-			}
-		} catch { /* resource dir unreadable, skip */ }
-	}
-
-	return await new Promise<void>((resolve, reject) => {
-		// Run twice for cross-references (\ref, \eqref, \label)
-		const runLatex = (pass: number) => {
-			const child = spawn(engine, [
-				"-interaction=nonstopmode",
-				"-halt-on-error",
-				"-output-directory", tmpDir,
-				texPath,
-			], { stdio: ["pipe", "pipe", "pipe"], cwd: tmpDir });
-
-			const stderrChunks: Buffer[] = [];
-			const stdoutChunks: Buffer[] = [];
-			let passSettled = false;
-			const timeoutMs = getPdfRenderTimeoutMs();
-			const timeout = setTimeout(() => {
-				if (passSettled) return;
-				passSettled = true;
-				child.kill("SIGTERM");
-				reject(new Error(`${engine} timed out after ${formatTimeoutMs(timeoutMs)} on pass ${pass}.`));
-			}, timeoutMs);
-			timeout.unref?.();
-
-			child.stdout.on("data", (chunk: Buffer | string) => {
-				stdoutChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-			});
-			child.stderr.on("data", (chunk: Buffer | string) => {
-				stderrChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-			});
-
-			child.once("error", (error) => {
-				if (passSettled) return;
-				passSettled = true;
-				clearTimeout(timeout);
-				const errno = error as NodeJS.ErrnoException;
-				if (errno.code === "ENOENT") {
-					reject(new Error(
-						`${engine} was not found. Install TeX Live (brew install --cask mactex) or set PANDOC_PDF_ENGINE.`,
-					));
-					return;
-				}
-				reject(error);
-			});
-
-			child.once("close", (code) => {
-				if (passSettled) return;
-				passSettled = true;
-				clearTimeout(timeout);
-				if (code !== 0 && pass === 2) {
-					const log = `${Buffer.concat(stdoutChunks).toString("utf-8")}\n${Buffer.concat(stderrChunks).toString("utf-8")}`;
-					// Extract the first LaTeX error line for a useful message
-					const errorMatch = log.match(/^! .+$/m);
-					const hint = errorMatch ? errorMatch[0] : log.trim().slice(-2000);
-					reject(new Error(`${engine} failed (exit ${code})${hint ? `: ${hint}` : ""}`));
-					return;
-				}
-				if (pass === 1) {
-					runLatex(2);
-				} else {
-					// Copy PDF to output path
-					const generatedPdf = join(tmpDir, "input.pdf");
-					import("node:fs/promises").then(fs =>
-						fs.copyFile(generatedPdf, outputPath).then(() => resolve())
-					).catch(reject);
-				}
-			});
-
-			child.stdin.end();
-		};
-
-		runLatex(1);
-	});
-}
-
 async function renderMarkdownToPdf(markdown: string, outputPath: string, resourcePath?: string): Promise<void> {
 	const pandocCommand = process.env.PANDOC_PATH?.trim() || "pandoc";
 	const pandocInput = normalizeMarkdownFencedBlocks(markdown);
 	const pdfEngine = process.env.PANDOC_PDF_ENGINE?.trim() || "xelatex";
 	const preamblePath = await ensurePdfPreamble();
 	const args = [
-		"-f", "markdown+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header+tex_math_dollars+autolink_bare_uris+superscript+subscript-raw_html-raw_attribute",
+		"-f", "markdown+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header+tex_math_dollars+autolink_bare_uris+superscript+subscript-raw_html-raw_attribute-raw_tex",
 		"-o", outputPath,
+		"--sandbox",
 		`--pdf-engine=${pdfEngine}`,
-		...getPandocLatexEngineOptions(pdfEngine),
+		...getPandocPdfEngineOptions(pdfEngine),
 		"-V", "geometry:margin=2.2cm",
 		"-V", "fontsize=11pt",
 		"-V", "linestretch=1.25",
@@ -2816,6 +2718,7 @@ async function renderMarkdownToPdf(markdown: string, outputPath: string, resourc
 		"-V", "linkcolor=blue",
 		"--include-in-header", preamblePath,
 	];
+	args.push(`--lua-filter=${PANDOC_SECURITY_FILTER_PATH}`);
 	args.push(`--lua-filter=${PANDOC_FIGURE_CROSSREF_FILTER_PATH}`);
 	if (resourcePath) args.push(`--resource-path=${resourcePath}`);
 
@@ -3057,14 +2960,108 @@ function rewriteGeneratedDiffHighlighting(latex: string): string {
 	return out.join("\n");
 }
 
+// Only LaTeX generated by Pandoc from Markdown reaches this compiler; direct .tex/.latex input is rejected before preview preparation.
+async function compileGeneratedMarkdownLatexToPdf(latexSource: string, outputPath: string, resourcePath?: string): Promise<void> {
+	const engine = process.env.PANDOC_PDF_ENGINE?.trim() || "xelatex";
+	const tmpDir = join(CACHE_DIR, `_latex_${Date.now()}`);
+	await mkdir(tmpDir, { recursive: true });
+
+	const texPath = join(tmpDir, "input.tex");
+	await writeFile(texPath, latexSource, "utf-8");
+
+	// Symlink resource directory contents so generated figure embeds can find their files.
+	if (resourcePath) {
+		const { readdirSync } = await import("node:fs");
+		try {
+			for (const entry of readdirSync(resourcePath)) {
+				const src = join(resourcePath, entry);
+				const dest = join(tmpDir, entry);
+				try { await import("node:fs/promises").then(fs => fs.symlink(src, dest)); } catch { /* ignore collisions */ }
+			}
+		} catch { /* resource dir unreadable, skip */ }
+	}
+
+	return await new Promise<void>((resolve, reject) => {
+		// Run twice for cross-references generated by Pandoc.
+		const runLatex = (pass: number) => {
+			const child = spawn(engine, [
+				"-interaction=nonstopmode",
+				"-halt-on-error",
+				"-no-shell-escape",
+				"-output-directory", tmpDir,
+				texPath,
+			], { stdio: ["pipe", "pipe", "pipe"], cwd: tmpDir });
+
+			const stderrChunks: Buffer[] = [];
+			const stdoutChunks: Buffer[] = [];
+			let passSettled = false;
+			const timeoutMs = getPdfRenderTimeoutMs();
+			const timeout = setTimeout(() => {
+				if (passSettled) return;
+				passSettled = true;
+				child.kill("SIGTERM");
+				reject(new Error(`${engine} timed out after ${formatTimeoutMs(timeoutMs)} on pass ${pass}.`));
+			}, timeoutMs);
+			timeout.unref?.();
+
+			child.stdout.on("data", (chunk: Buffer | string) => {
+				stdoutChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+			});
+			child.stderr.on("data", (chunk: Buffer | string) => {
+				stderrChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+			});
+
+			child.once("error", (error) => {
+				if (passSettled) return;
+				passSettled = true;
+				clearTimeout(timeout);
+				const errno = error as NodeJS.ErrnoException;
+				if (errno.code === "ENOENT") {
+					reject(new Error(
+						`${engine} was not found. Install TeX Live (brew install --cask mactex) or set PANDOC_PDF_ENGINE.`,
+					));
+					return;
+				}
+				reject(error);
+			});
+
+			child.once("close", (code) => {
+				if (passSettled) return;
+				passSettled = true;
+				clearTimeout(timeout);
+				if (code !== 0 && pass === 2) {
+					const log = `${Buffer.concat(stdoutChunks).toString("utf-8")}\n${Buffer.concat(stderrChunks).toString("utf-8")}`;
+					const errorMatch = log.match(/^! .+$/m);
+					const hint = errorMatch ? errorMatch[0] : log.trim().slice(-2000);
+					reject(new Error(`${engine} failed (exit ${code})${hint ? `: ${hint}` : ""}`));
+					return;
+				}
+				if (pass === 1) {
+					runLatex(2);
+				} else {
+					const generatedPdf = join(tmpDir, "input.pdf");
+					import("node:fs/promises").then(fs =>
+						fs.copyFile(generatedPdf, outputPath).then(() => resolve())
+					).catch(reject);
+				}
+			});
+
+			child.stdin.end();
+		};
+
+		runLatex(1);
+	});
+}
+
 async function renderMarkdownToPdfViaGeneratedLatex(markdown: string, outputPath: string, resourcePath?: string): Promise<void> {
 	const pandocCommand = process.env.PANDOC_PATH?.trim() || "pandoc";
 	const pandocInput = normalizeMarkdownFencedBlocks(markdown);
 	const preamblePath = await ensurePdfPreamble();
 	const args = [
-		"-f", "markdown+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header+tex_math_dollars+autolink_bare_uris+superscript+subscript-raw_html-raw_attribute",
+		"-f", "markdown+lists_without_preceding_blankline-blank_before_blockquote-blank_before_header+tex_math_dollars+autolink_bare_uris+superscript+subscript-raw_html-raw_attribute-raw_tex",
 		"-t", "latex",
 		"-s",
+		"--sandbox",
 		"-V", "geometry:margin=2.2cm",
 		"-V", "fontsize=11pt",
 		"-V", "linestretch=1.25",
@@ -3072,6 +3069,7 @@ async function renderMarkdownToPdfViaGeneratedLatex(markdown: string, outputPath
 		"-V", "linkcolor=blue",
 		"--include-in-header", preamblePath,
 	];
+	args.push(`--lua-filter=${PANDOC_SECURITY_FILTER_PATH}`);
 	args.push(`--lua-filter=${PANDOC_FIGURE_CROSSREF_FILTER_PATH}`);
 	if (resourcePath) args.push(`--resource-path=${resourcePath}`);
 
@@ -3129,7 +3127,7 @@ async function renderMarkdownToPdfViaGeneratedLatex(markdown: string, outputPath
 		child.stdin.end(pandocInput);
 	});
 
-	await compileLatexToPdf(rewriteGeneratedDiffHighlighting(generatedLatex), outputPath, resourcePath);
+	await compileGeneratedMarkdownLatexToPdf(rewriteGeneratedDiffHighlighting(generatedLatex), outputPath, resourcePath);
 }
 
 class MermaidCliMissingError extends Error {}
@@ -3328,14 +3326,11 @@ async function renderPreviewPdfToFile(
 	markdown: string,
 	outputPath?: string,
 	resourcePath?: string,
-	isLatex?: boolean,
 	onWarning?: (message: string) => void,
 ): Promise<string> {
-	const markdownWithoutHtmlComments = isLatex ? markdown : stripMarkdownHtmlCommentsPreservingYamlFrontMatter(markdown);
-	const normalizedMarkdown = isLatex
-		? markdownWithoutHtmlComments
-		: normalizeSubSupTags(normalizeMarkdownFencedBlocks(normalizeObsidianImages(normalizeMathDelimiters(markdownWithoutHtmlComments))));
-	const mermaidPrepared = isLatex ? { markdown: normalizedMarkdown, found: 0, replaced: 0, failed: 0, missingCli: false } : await preprocessMermaidForPdf(normalizedMarkdown);
+	const markdownWithoutHtmlComments = stripMarkdownHtmlCommentsPreservingYamlFrontMatter(markdown);
+	const normalizedMarkdown = normalizeSubSupTags(normalizeMarkdownFencedBlocks(normalizeObsidianImages(normalizeMathDelimiters(markdownWithoutHtmlComments))));
+	const mermaidPrepared = await preprocessMermaidForPdf(normalizedMarkdown);
 
 	if (mermaidPrepared.missingCli) {
 		onWarning?.("Mermaid CLI (mmdc) not found; Mermaid blocks are kept as code in PDF. Install @mermaid-js/mermaid-cli or set MERMAID_CLI_PATH.");
@@ -3343,22 +3338,20 @@ async function renderPreviewPdfToFile(
 		onWarning?.(`Failed to render ${mermaidPrepared.failed} Mermaid block${mermaidPrepared.failed === 1 ? "" : "s"} for PDF. Unrendered blocks are kept as code.`);
 	}
 
-	const markdownForPdf = isLatex ? mermaidPrepared.markdown : highlightAnnotationMarkersForPdf(mermaidPrepared.markdown);
+	const markdownForPdf = highlightAnnotationMarkersForPdf(mermaidPrepared.markdown);
 	const hash = createHash("sha256")
 		.update(RENDER_VERSION)
 		.update("\u0000")
 		.update("pdf")
 		.update("\u0000")
-		.update(buildRenderCacheKey("pdf", resourcePath, isLatex))
+		.update(buildRenderCacheKey("pdf", resourcePath))
 		.update("\u0000")
 		.update(markdownForPdf)
 		.digest("hex");
 	const pdfPath = outputPath ?? join(CACHE_DIR, `${hash}.pdf`);
 
 	await mkdir(dirname(pdfPath), { recursive: true });
-	if (isLatex) {
-		await compileLatexToPdf(markdownForPdf, pdfPath, resourcePath);
-	} else if (hasMarkdownDiffFence(markdownForPdf)) {
+	if (hasMarkdownDiffFence(markdownForPdf)) {
 		await renderMarkdownToPdfViaGeneratedLatex(markdownForPdf, pdfPath, resourcePath);
 	} else {
 		await renderMarkdownToPdf(markdownForPdf, pdfPath, resourcePath);
@@ -3366,14 +3359,14 @@ async function renderPreviewPdfToFile(
 	return pdfPath;
 }
 
-async function exportPdf(ctx: ExtensionCommandContext, markdownOverride?: string, resourcePath?: string, isLatex?: boolean): Promise<void> {
+async function exportPdf(ctx: ExtensionCommandContext, markdownOverride?: string, resourcePath?: string): Promise<void> {
 	const markdown = markdownOverride ?? getLastAssistantMarkdown(ctx);
 	if (!markdown) {
 		ctx.ui.notify("No assistant markdown found in the current branch.", "warning");
 		return;
 	}
 
-	const pdfPath = await renderPreviewPdfToFile(markdown, undefined, resourcePath, isLatex, (message) => ctx.ui.notify(message, "warning"));
+	const pdfPath = await renderPreviewPdfToFile(markdown, undefined, resourcePath, (message) => ctx.ui.notify(message, "warning"));
 	await openFileInDefaultBrowser(pdfPath);
 }
 
@@ -3652,11 +3645,27 @@ function buildBrowserHtmlFromPandocFragment(
 	const baseTag = resourcePath ? `\n<base href="${pathToFileURL(resourcePath + "/").href}" />` : "";
 	const annotationHelpersScript = ANNOTATION_HELPERS_SOURCE.replace(/<\/script/gi, "<\\/script");
 	const annotationPlaceholdersJson = JSON.stringify(annotationPlaceholders).replace(/</g, "\\u003c");
+	const scriptNonce = randomBytes(18).toString("base64url");
+	const contentSecurityPolicy = [
+		"default-src 'none'",
+		"base-uri 'self'",
+		"connect-src 'self' https://cdn.jsdelivr.net https://unpkg.com",
+		"font-src 'self' data: https://cdn.jsdelivr.net",
+		"form-action 'none'",
+		"frame-ancestors 'none'",
+		"frame-src 'self'",
+		"img-src 'self' data: file: http: https:",
+		`script-src 'nonce-${scriptNonce}' 'strict-dynamic' https://cdn.jsdelivr.net`,
+		"script-src-attr 'none'",
+		"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+		"object-src 'self'",
+	].join("; ");
 	return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />${baseTag}
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta id="${PREVIEW_CSP_META_ID}" http-equiv="Content-Security-Policy" content="${contentSecurityPolicy}" />
 <title>Markdown Preview</title>
 <style>
 :root {
@@ -3875,10 +3884,10 @@ body {
 </head>
 <body>
   <article id="preview-root">${fragmentHtml}</article>
-  <script>
+  <script nonce="${scriptNonce}">
 ${annotationHelpersScript}
   </script>
-  <script type="module">
+  <script type="module" nonce="${scriptNonce}">
   (async () => {
     const annotationHelpers = window.PiMarkdownPreviewAnnotationHelpers || null;
     const previewAnnotationPlaceholders = ${annotationPlaceholdersJson};
@@ -4249,12 +4258,11 @@ async function renderPreviewHtmlDocument(
 	markdown: string,
 	style: PreviewStyle,
 	resourcePath?: string,
-	isLatex?: boolean,
 	fontSizePx?: number,
 ): Promise<{ html: string; normalizedMarkdown: string; fontSizePx: number }> {
 	const previewFontSizePx = normalizePreviewFontSizePx(fontSizePx, DEFAULT_BROWSER_PREVIEW_FONT_SIZE_PX);
-	const { normalizedMarkdown, pandocMarkdown, annotationPlaceholders } = prepareBrowserPreviewMarkdown(markdown, isLatex);
-	const fragmentHtml = await renderMarkdownToHtmlWithPandoc(pandocMarkdown, resourcePath, isLatex);
+	const { normalizedMarkdown, pandocMarkdown, annotationPlaceholders } = prepareBrowserPreviewMarkdown(markdown);
+	const fragmentHtml = await renderMarkdownToHtmlWithPandoc(pandocMarkdown, resourcePath);
 	return {
 		html: buildBrowserHtmlFromPandocFragment(fragmentHtml, style, resourcePath, annotationPlaceholders, previewFontSizePx),
 		normalizedMarkdown,
@@ -4266,11 +4274,10 @@ async function renderPreviewHtmlToFile(
 	markdown: string,
 	style: PreviewStyle,
 	resourcePath?: string,
-	isLatex?: boolean,
 	fontSizePx?: number,
 	outputPath?: string,
 ): Promise<string> {
-	const rendered = await renderPreviewHtmlDocument(markdown, style, resourcePath, isLatex, fontSizePx);
+	const rendered = await renderPreviewHtmlDocument(markdown, style, resourcePath, fontSizePx);
 	const hash = createHash("sha256")
 		.update(RENDER_VERSION)
 		.update("\u0000")
@@ -4280,7 +4287,7 @@ async function renderPreviewHtmlToFile(
 		.update("\u0000")
 		.update(`fontSize=${rendered.fontSizePx}`)
 		.update("\u0000")
-		.update(buildRenderCacheKey("html", resourcePath, isLatex))
+		.update(buildRenderCacheKey("html", resourcePath))
 		.update("\u0000")
 		.update(rendered.normalizedMarkdown)
 		.digest("hex");
@@ -4291,14 +4298,14 @@ async function renderPreviewHtmlToFile(
 	return htmlPath;
 }
 
-export async function openPreviewInBrowser(ctx: ExtensionCommandContext, markdownOverride?: string, resourcePath?: string, isLatex?: boolean, fontSizePx?: number): Promise<void> {
+export async function openPreviewInBrowser(ctx: ExtensionCommandContext, markdownOverride?: string, resourcePath?: string, fontSizePx?: number): Promise<void> {
 	const markdown = markdownOverride ?? getLastAssistantMarkdown(ctx);
 	if (!markdown) {
 		throw new Error("No assistant markdown found in the current branch.");
 	}
 
 	const style = getPreviewStyle(ctx.ui.theme);
-	const htmlPath = await renderPreviewHtmlToFile(markdown, style, resourcePath, isLatex, fontSizePx);
+	const htmlPath = await renderPreviewHtmlToFile(markdown, style, resourcePath, fontSizePx);
 	await openFileInDefaultBrowser(htmlPath, true);
 }
 
@@ -4314,13 +4321,12 @@ async function renderPreviewPngFiles(
 	style: PreviewStyle,
 	outputPath?: string,
 	resourcePath?: string,
-	isLatex?: boolean,
 	fontSizePx?: number,
 	signal?: AbortSignal,
 ): Promise<{ paths: string[]; pageCount: number; truncatedPages: boolean; themeMode: ThemeMode }> {
 	const previewFontSizePx = normalizePreviewFontSizePx(fontSizePx, DEFAULT_TERMINAL_PREVIEW_FONT_SIZE_PX);
-	const preview = await renderPreview(markdown, style, signal, resourcePath, undefined, isLatex, previewFontSizePx);
-	const artifactKey = buildRenderCacheKey(`${style.cacheKey}|artifact=png|fontSize=${previewFontSizePx}|scale=${getTerminalDeviceScaleFactor()}`, resourcePath, isLatex);
+	const preview = await renderPreview(markdown, style, signal, resourcePath, undefined, previewFontSizePx);
+	const artifactKey = buildRenderCacheKey(`${style.cacheKey}|artifact=png|fontSize=${previewFontSizePx}|scale=${getTerminalDeviceScaleFactor()}`, resourcePath);
 	const hash = createHash("sha256")
 		.update(RENDER_VERSION)
 		.update("\u0000")
@@ -4866,7 +4872,6 @@ export default function (pi: ExtensionAPI) {
 		style: PreviewStyle,
 		resourcePath: string,
 		fontSizePx: number,
-		isLatex = false,
 	): string =>
 		createHash("sha256")
 			.update(RENDER_VERSION)
@@ -4879,7 +4884,7 @@ export default function (pi: ExtensionAPI) {
 			.update("\u0000")
 			.update(String(fontSizePx))
 			.update("\u0000")
-			.update(isLatex ? "latex" : "markdown")
+			.update("markdown")
 			.update("\u0000")
 			.update(markdown)
 			.digest("hex");
@@ -4900,7 +4905,7 @@ export default function (pi: ExtensionAPI) {
 		activeWatch.pendingRenderKey = renderKey;
 		const renderGeneration = ++activeWatch.renderGeneration;
 		try {
-			const rendered = await renderPreviewHtmlDocument(response.markdown, style, activeWatch.resourcePath, false, activeWatch.fontSizePx);
+			const rendered = await renderPreviewHtmlDocument(response.markdown, style, activeWatch.resourcePath, activeWatch.fontSizePx);
 			if (!isBrowserWatchActive(activeWatch) || activeWatch.renderGeneration !== renderGeneration || activeWatch.source.kind !== "responses") return false;
 			activeWatch.server.updateDocument(rendered.html, {
 				appendToHistory: response.responseKey !== activeWatch.source.lastResponseKey,
@@ -4953,6 +4958,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const readBrowserFileWatchSnapshot = async (filePath: string) => {
+		assertSupportedFilePreviewPath(filePath);
 		const fileContent = await readFile(filePath, "utf-8");
 		const prepared = prepareFilePreview(filePath, fileContent);
 		const contentHash = createHash("sha256").update(fileContent).digest("hex");
@@ -4999,7 +5005,6 @@ export default function (pi: ExtensionAPI) {
 			style,
 			activeWatch.resourcePath,
 			activeWatch.fontSizePx,
-			snapshot.isLatex,
 		);
 		if (!force && renderKey === activeWatch.lastRenderKey) {
 			activeWatch.source.lastError = undefined;
@@ -5013,7 +5018,6 @@ export default function (pi: ExtensionAPI) {
 				snapshot.markdown,
 				style,
 				activeWatch.resourcePath,
-				snapshot.isLatex,
 				activeWatch.fontSizePx,
 			);
 			if (!isBrowserWatchActive(activeWatch) || activeWatch.renderGeneration !== renderGeneration || activeWatch.source.kind !== "file") return false;
@@ -5130,7 +5134,7 @@ export default function (pi: ExtensionAPI) {
 			let html: string;
 			let renderKey: string;
 			if (response) {
-				const rendered = await renderPreviewHtmlDocument(response.markdown, style, resourcePath, false, previewFontSizePx);
+				const rendered = await renderPreviewHtmlDocument(response.markdown, style, resourcePath, previewFontSizePx);
 				html = rendered.html;
 				renderKey = getBrowserWatchRenderKey(response.responseKey, response.markdown, style, resourcePath, previewFontSizePx);
 			} else {
@@ -5200,6 +5204,7 @@ export default function (pi: ExtensionAPI) {
 
 	const startBrowserFileWatch = async (ctx: ExtensionCommandContext, rawFilePath: string, fontSizePx?: number): Promise<void> => {
 		const filePath = resolveUserPath(ctx, rawFilePath);
+		assertSupportedFilePreviewPath(filePath);
 		const id = await resolveBrowserFileWatchId(filePath);
 		if (pendingBrowserWatchCleanups.has(id)) {
 			throw new Error(`The previous watcher for ${filePath} did not clean up completely. Retry /preview-browser --stop --file ${rawFilePath} first.`);
@@ -5254,14 +5259,13 @@ export default function (pi: ExtensionAPI) {
 			const snapshot = await readBrowserFileWatchSnapshot(filePath);
 			const resourcePath = dirname(filePath);
 			const style = getPreviewStyle(ctx.ui.theme);
-			const rendered = await renderPreviewHtmlDocument(snapshot.markdown, style, resourcePath, snapshot.isLatex, previewFontSizePx);
+			const rendered = await renderPreviewHtmlDocument(snapshot.markdown, style, resourcePath, previewFontSizePx);
 			const renderKey = getBrowserWatchRenderKey(
 				`file:${snapshot.contentHash}`,
 				snapshot.markdown,
 				style,
 				resourcePath,
 				previewFontSizePx,
-				snapshot.isLatex,
 			);
 			if (!ownsBrowserWatchOperation(operation) || provisionalBrowserWatches.get(id) !== provisional) return;
 
@@ -5453,15 +5457,14 @@ export default function (pi: ExtensionAPI) {
 
 		let markdown: string | undefined;
 		let resourcePath: string | undefined;
-		let isLatex = false;
 		if (parsed.file) {
 			try {
 				const filePath = resolveUserPath(ctx, parsed.file);
+				assertSupportedFilePreviewPath(filePath);
 				const fileContent = await readFile(filePath, "utf-8");
 				const prepared = prepareFilePreview(filePath, fileContent);
 				resourcePath = dirname(filePath);
 				markdown = prepared.markdown;
-				isLatex = prepared.isLatex;
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				ctx.ui.notify(`Failed to read file: ${message}`, "error");
@@ -5482,7 +5485,7 @@ export default function (pi: ExtensionAPI) {
 
 		if (parsed.target === "browser") {
 			try {
-				await openPreviewInBrowser(ctx, markdown, resourcePath, isLatex, parsed.fontSizePx);
+				await openPreviewInBrowser(ctx, markdown, resourcePath, parsed.fontSizePx);
 				const watchHint = hasShownBrowserWatchHint
 					? ""
 					: " Tip: /preview-browser --watch auto-refreshes completed responses; add a file path to watch that file.";
@@ -5498,7 +5501,7 @@ export default function (pi: ExtensionAPI) {
 		if (parsed.target === "pdf") {
 			try {
 				ctx.ui.notify("Exporting PDF preview...", "info");
-				await exportPdf(ctx, markdown, resourcePath, isLatex);
+				await exportPdf(ctx, markdown, resourcePath);
 				ctx.ui.notify("Opened PDF preview.", "info");
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -5507,17 +5510,17 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		await openPreview(ctx, markdown, resourcePath, isLatex, parsed.fontSizePx);
+		await openPreview(ctx, markdown, resourcePath, parsed.fontSizePx);
 	};
 
 	if (shouldRegisterPreviewExportTool()) {
 		pi.registerTool<typeof previewExportSchema, PreviewExportToolDetails | undefined>({
 			name: "preview_export",
 			label: "Preview Export",
-			description: "Render Markdown/LaTeX, a local file, or the latest assistant response to PDF, HTML, or PNG artifact files. Use for remote/headless/Telegram-style sessions where slash-command previews cannot display interactively.",
-			promptSnippet: "Export rendered Markdown/LaTeX previews as PDF, HTML, or PNG artifact files",
+			description: "Render Markdown, a local file, or the latest assistant response to PDF, HTML, or PNG artifact files. Use for remote/headless/Telegram-style sessions where slash-command previews cannot display interactively.",
+			promptSnippet: "Export rendered Markdown previews as PDF, HTML, or PNG artifact files",
 			promptGuidelines: [
-				"Use preview_export when the user asks to turn the latest response, provided Markdown/LaTeX, or a local Markdown/LaTeX/code file into a PDF, HTML page, or image file.",
+				"Use preview_export when the user asks to turn the latest response, provided Markdown, or a local Markdown/code file into a PDF, HTML page, or image file.",
 				"If exporting content composed in the same assistant turn, preview_export should receive that content in its markdown parameter instead of relying on last_assistant.",
 				"preview_export returns local artifact paths; use another available sending/uploading tool to deliver those files to the user when requested.",
 			],
@@ -5543,16 +5546,16 @@ export default function (pi: ExtensionAPI) {
 				});
 
 				if (format === "pdf") {
-					const pdfPath = await renderPreviewPdfToFile(input.markdown, outputPath, input.resourcePath, input.isLatex, (message) => {
+					const pdfPath = await renderPreviewPdfToFile(input.markdown, outputPath, input.resourcePath, (message) => {
 						warnings.push(message);
 						onUpdate?.({ content: [{ type: "text", text: message }], details: undefined });
 					});
 					paths = [pdfPath];
 				} else if (format === "html") {
-					const htmlPath = await renderPreviewHtmlToFile(input.markdown, style, input.resourcePath, input.isLatex, params.fontSizePx, outputPath);
+					const htmlPath = await renderPreviewHtmlToFile(input.markdown, style, input.resourcePath, params.fontSizePx, outputPath);
 					paths = [htmlPath];
 				} else {
-					const pngResult = await renderPreviewPngFiles(input.markdown, style, outputPath, input.resourcePath, input.isLatex, params.fontSizePx, signal);
+					const pngResult = await renderPreviewPngFiles(input.markdown, style, outputPath, input.resourcePath, params.fontSizePx, signal);
 					paths = pngResult.paths;
 					pageCount = pngResult.pageCount;
 					truncatedPages = pngResult.truncatedPages;

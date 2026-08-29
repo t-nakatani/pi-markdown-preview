@@ -10,6 +10,7 @@ const SHARE_PATH = "/__pi_markdown_preview_share__";
 const RESOURCE_PREFIX = "/__pi_markdown_preview_resource__/";
 const ABSOLUTE_IMAGE_PREFIX = "/__pi_markdown_preview_absolute_image__/";
 const BASE_TAG_PATTERN = /<base\s+href=(?:"[^"]*"|'[^']*')\s*\/?>/i;
+const PREVIEW_CSP_META_PATTERN = /<meta\b(?=[^>]*\bid=(?:"pi-markdown-preview-csp"|'pi-markdown-preview-csp'))[^>]*>/i;
 const DEFAULT_HISTORY_LIMIT = 20;
 
 function escapeBrowserWatchHtmlText(value) {
@@ -199,11 +200,13 @@ function getHtmlSecurityHeaders(scriptNonce) {
 			"base-uri 'self'",
 			"connect-src 'self' https://cdn.jsdelivr.net https://unpkg.com",
 			"font-src 'self' data: https://cdn.jsdelivr.net",
+			"form-action 'none'",
 			"frame-ancestors 'none'",
 			"frame-src 'self'",
 			"img-src 'self' data: http: https:",
 			"object-src 'self'",
 			`script-src 'nonce-${scriptNonce}' 'strict-dynamic' https://cdn.jsdelivr.net`,
+			"script-src-attr 'none'",
 			"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
 		].join("; "),
 	};
@@ -219,6 +222,7 @@ function getHtmlSecurityHeaders(scriptNonce) {
  */
 export function prepareBrowserWatchHtml(html, navigation, scriptNonce) {
 	let watchedHtml = BASE_TAG_PATTERN.test(html) ? html.replace(BASE_TAG_PATTERN, "") : html;
+	watchedHtml = PREVIEW_CSP_META_PATTERN.test(watchedHtml) ? watchedHtml.replace(PREVIEW_CSP_META_PATTERN, "") : watchedHtml;
 	if (!/<link\s+[^>]*rel=(?:"icon"|'icon')[^>]*>/i.test(watchedHtml)) {
 		watchedHtml = watchedHtml.replace(/<\/head>/i, '<link rel="icon" href="data:," />\n</head>');
 	}
@@ -519,9 +523,11 @@ export function prepareBrowserWatchHtml(html, navigation, scriptNonce) {
 	const completeHtml = /<\/body>/i.test(watchedHtml)
 		? watchedHtml.replace(/<\/body>/i, `${watchUi}\n</body>`)
 		: `${watchedHtml}\n${watchUi}`;
-	return scriptNonce
-		? completeHtml.replace(/<script(?=[\s>])/gi, `<script nonce="${scriptNonce}"`)
-		: completeHtml;
+	if (!scriptNonce) return completeHtml;
+	return completeHtml.replace(/<script\b([^>]*)>/gi, (_match, attributes) => {
+		const withoutNonce = String(attributes).replace(/\snonce\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+		return `<script nonce="${scriptNonce}"${withoutNonce}>`;
+	});
 }
 
 /**

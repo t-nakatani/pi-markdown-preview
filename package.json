@@ -1,7 +1,7 @@
 {
   "name": "pi-markdown-preview",
-  "version": "0.15.0",
-  "description": "Rendered markdown + LaTeX preview for pi, with terminal, browser, and PDF output",
+  "version": "0.15.1",
+  "description": "Rendered Markdown preview for pi, with terminal, browser, and PDF output",
   "type": "module",
   "exports": {
     ".": {
@@ -45,7 +45,7 @@
     "@iconify-json/logos": "1.2.11",
     "@iconify-json/lucide": "1.2.120",
     "@types/node": "^24.3.0",
-    "mermaid": "11.16.0",
+    "mermaid": "11.16.1",
     "typebox": "^1.1.39",
     "typescript": "^5.7.3"
   }
