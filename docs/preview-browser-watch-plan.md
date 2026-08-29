@@ -57,7 +57,7 @@ This should be restructured carefully so only watch start/stop/status operations
 
 The existing browser renderer already contains the desired presentation pipeline:
 
-- Markdown/LaTeX normalization
+- Markdown and math normalization
 - Pandoc conversion
 - theme-derived CSS
 - annotation placeholders

@@ -1,6 +1,6 @@
 # pi-markdown-preview
 
-Preview assistant responses and local Markdown, LaTeX, code, diff, and other text-based files from [pi](https://pi.dev) in the terminal, browser, or as PDF, with math rendering, syntax highlighting, Mermaid, and theme-aware styling.
+Preview assistant responses and local Markdown, code, diff, and other text-based files from [pi](https://pi.dev) in the terminal, browser, or as PDF, with math rendering, syntax highlighting, Mermaid, and theme-aware styling.
 
 ## Screenshots
 
@@ -29,14 +29,14 @@ Preview adapts to your pi theme. Examples with a custom theme and the built-in d
 - **Terminal preview (default)** — renders markdown as PNG images displayed inline (Kitty, iTerm2, Ghostty, WezTerm). Long responses are split across navigable pages at block boundaries when possible, with a fixed-height fallback for oversized content.
 - **Browser preview** — opens rendered HTML in your default browser as a single continuous scrollable document, with optional completion-level auto-refresh and response navigation via `--watch` (`-w`)
 - **PDF export** — exports markdown to PDF via pandoc + LaTeX and opens it in your default PDF viewer
-- **LLM-callable artifact export** — lets pi render the latest response, supplied Markdown/LaTeX, or a local file to PDF, HTML, or PNG files for remote/headless workflows such as Telegram delivery
+- **LLM-callable artifact export** — lets pi render the latest response, supplied Markdown, or a local file to PDF, HTML, or PNG files for remote/headless workflows such as Telegram delivery
 - **Mermaid diagrams** — renders ` ```mermaid` code blocks as SVG diagrams in terminal/browser previews, and as high-quality vector diagrams in PDF export when Mermaid CLI is available
-- **LaTeX/math support** — renders `$inline$`, `$$display$$`, `\(...\)`, and `\[...\]` math via MathML with selective MathJax fallback for pandoc-unsupported browser/terminal equations, or native LaTeX (PDF)
+- **Math support** — renders `$inline$`, `$$display$$`, `\(...\)`, and `\[...\]` math via MathML with selective MathJax fallback for pandoc-unsupported browser/terminal equations and Markdown PDF export
 - **Syntax highlighting** — fenced code blocks in markdown and standalone code files are rendered with theme-aware syntax colouring via pandoc. Supports 50+ languages including TypeScript, Python, Rust, Go, C/C++, Julia, and more.
 - **Annotation marker highlighting** — inline `[an: ...]` markers are highlighted in terminal/browser/PDF previews as note-only chips (`...`, without the `[an: ]` wrapper) outside code blocks; long notes wrap correctly in PDF instead of running off the page
 - **Theme-aware** — matches your pi theme (dark/light inference, export page/card colours, Markdown colours, accent colours, syntax colours)
 - **Response picker** — select any past assistant response to preview, not just the latest
-- **File preview** — preview arbitrary Markdown files (including `.md`, `.mdx`, `.rmd`, and lightweight `.qmd` documents), LaTeX `.tex` files, diff/patch files, or code files (`.py`, `.ts`, `.js`, `.rs`, etc.) from the filesystem. Markdown HTML comments are omitted outside code, local image/PDF figures and basic Quarto/pandoc-crossref figure references are supported, and no Quarto computation is executed. LaTeX files are rendered as documents with full math and sectioning; diff files are rendered with coloured add/remove lines; code files are rendered with syntax highlighting. Use Quarto itself when full Quarto project, filter, subfigure, chapter-aware numbering, or execution semantics are required.
+- **File preview** — preview arbitrary Markdown files (including `.md`, `.mdx`, `.rmd`, and lightweight `.qmd` documents), diff/patch files, or code files (`.py`, `.ts`, `.js`, `.rs`, etc.) from the filesystem. `.tex` and `.latex` source files are rejected. Markdown HTML comments are omitted outside code, local image/PDF figures and basic Quarto/pandoc-crossref figure references are supported, and no Quarto computation is executed. Diff files are rendered with coloured add/remove lines; code files are rendered with syntax highlighting. Use Quarto itself when full Quarto project, filter, subfigure, chapter-aware numbering, or execution semantics are required.
 - **Caching** — rendered pages are cached for instant re-display; refresh (`r`) bypasses cache
 
 ## Prerequisites
@@ -73,13 +73,13 @@ pi install npm:pi-markdown-preview
 Or from GitHub:
 
 ```bash
-pi install https://github.com/omaclaren/pi-markdown-preview
+pi install https://github.com/t-nakatani/pi-markdown-preview
 ```
 
 Or try it without installing:
 
 ```bash
-pi -e https://github.com/omaclaren/pi-markdown-preview
+pi -e https://github.com/t-nakatani/pi-markdown-preview
 ```
 
 ## Usage
@@ -88,7 +88,7 @@ pi -e https://github.com/omaclaren/pi-markdown-preview
 |---------|-------------|
 | `/preview` | Preview the latest assistant response in terminal |
 | `/preview --pick` | Select from all assistant responses |
-| `/preview <path/to/file>` | Preview a Markdown, LaTeX, diff, or code file |
+| `/preview <path/to/file>` | Preview a Markdown, diff, or code file |
 | `/preview --file <path/to/file>` | Preview a file (explicit flag) |
 | `/preview --browser` (`-b`) | Open preview in cmux when available, otherwise the system browser |
 | `/preview --font-size 14` | Preview with a custom terminal/browser font size in px (defaults: terminal 16, browser 15) |
@@ -125,10 +125,10 @@ Watch history starts with the initial preview and retains the latest 20 complete
 
 ### LLM-callable artifact export
 
-The extension also registers a `preview_export` tool that pi can call directly. It renders Markdown/LaTeX content, a local file, or the latest assistant response to artifact files and returns their paths instead of requiring an interactive terminal/browser preview.
+The extension also registers a `preview_export` tool that pi can call directly. It renders Markdown content, a local file, or the latest assistant response to artifact files and returns their paths instead of requiring an interactive terminal/browser preview.
 
 Supported formats:
-- `pdf` — writes a PDF file using the same pandoc + LaTeX path as `/preview-pdf`
+- `pdf` — writes a PDF file using the same Pandoc Markdown path as `/preview-pdf`
 - `html` — writes a standalone rendered HTML preview
 - `png` — writes one PNG per rendered preview page, appending `-1-of-N`, `-2-of-N`, etc. for multi-page output
 
@@ -140,6 +140,18 @@ Example user requests pi can satisfy with `preview_export`:
 Make the last answer a PDF and send it to me.
 Render ./report.md as HTML.
 Export this markdown as PNG pages.
+```
+
+## Security and trust boundary
+
+Treat this extension as a renderer for trusted documents, not as a complete sandbox for hostile Markdown.
+
+- Markdown rendering disables raw TeX, runs Pandoc with `--sandbox`, and applies an attribute and URL allowlist. Markdown PDF rendering also converts suspicious math containing file, shell, or macro-definition commands to escaped text and passes `-no-shell-escape` to the LaTeX engine.
+- Browser documents use a nonce-based CSP. Watch mode serves the document on loopback with an authenticated session and applies the CSP as an HTTP header. Mermaid, MathJax, icon packs, and explicitly referenced network images still require network access when their URLs are used.
+- `preview_export` runs with Pi's local OS permissions. `source=file` can read files that Pi can read, `resourcePath` and `outputPath` are caller-controlled local paths, and `open` can launch a local application. Disable the tool in workflows that process untrusted agent instructions or content:
+
+```bash
+export PI_MARKDOWN_PREVIEW_REGISTER_EXPORT_TOOL=false
 ```
 
 ### Programmatic helper exports
@@ -154,8 +166,8 @@ import {
 } from "pi-markdown-preview";
 ```
 
-- `openPreview(ctx, markdownOverride?, resourcePath?, isLatex?, fontSizePx?)` opens the inline terminal preview.
-- `openPreviewInBrowser(ctx, markdownOverride?, resourcePath?, isLatex?, fontSizePx?)` writes and opens the browser HTML preview.
+- `openPreview(ctx, markdownOverride?, resourcePath?, fontSizePx?)` opens the inline terminal preview.
+- `openPreviewInBrowser(ctx, markdownOverride?, resourcePath?, fontSizePx?)` writes and opens the browser HTML preview.
 - `closeSharedPreviewBrowser()` closes the shared headless Chromium instance used for terminal/PNG rendering. Importing extensions can call this from their own `session_shutdown` handler; the bundled extension also calls it on pi shutdown/reload/switch.
 
 Additional accepted argument aliases:

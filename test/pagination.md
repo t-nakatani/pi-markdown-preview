@@ -130,7 +130,7 @@ console.log(observations.join("\n"));
 17. Preserve left/right page navigation in the terminal overlay.
 18. Preserve PNG export naming such as `1-of-N` and `2-of-N`.
 19. Leave browser preview continuous and unsplit.
-20. Leave LaTeX-driven PDF pagination unchanged.
+20. Leave PDF pagination unchanged.
 21. Display a warning only when the maximum render height truncates content.
 22. Keep old cache entries isolated through a render-version bump.
 23. Exercise both dark and light visual themes.

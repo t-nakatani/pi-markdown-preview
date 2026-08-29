@@ -21,7 +21,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/omaclaren/pi-markdown-preview.git"
+    "url": "git+https://github.com/t-nakatani/pi-markdown-preview.git"
   },
   "pi": {
     "extensions": [
